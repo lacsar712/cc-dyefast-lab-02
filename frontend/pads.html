@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>色牢度染厂台 · 轧染开车</title>
+  <link rel="stylesheet" href="/static/css/dyefast.css" />
+</head>
+<body class="loom-shell">
+  <aside class="loom-rail" id="loom-rail"></aside>
+  <main class="loom-main">
+    <header class="loom-head">
+      <h1>轧染开车</h1>
+      <p class="muted">轧染中禁止测牢度；已落布才可测三项牢度</p>
+      <p id="session-banner" class="muted">加载会话…</p>
+    </header>
+    <div id="flash-bar" class="flash hidden"></div>
+    <section class="card">
+      <div class="card-head"><h2>在机数据</h2><button type="button" id="btn-refresh">刷新</button></div>
+      <div id="data-table"></div>
+    </section>
+    <section class="card">
+      <h2>本工序写入</h2>
+      <form id="action-form" class="grid-form" data-write-only>
+        <label>开车号<input name="run_no" type="text" required /></label>
+        <label>坯布批号<input name="lot_no" type="text" required /></label>
+        <label>配方号<input name="recipe_no" type="text" required /></label>
+        <label>车速m/min<input name="speed_mpm" type="number" required /></label>
+        <label>状态<input name="status" type="text" required /></label>
+        <label>备注<input name="note" type="text" /></label>
+        <button type="submit" data-write-only>提交写入</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>工序汇总</h2>
+      <pre id="summary-box" class="mono"></pre>
+      <p class="muted">主链：坯布入厂 → 染液配方 → 轧染开车 → 皂洗/摩擦/日晒牢度 → 色差判级 → 出厂色卡</p>
+    </section>
+    <section class="card">
+      <h2>染程联读</h2>
+      <div class="row">
+        <label>坯布批号<input id="cross-lot" placeholder="例如 LOT-靛蓝07" /></label>
+        <button type="button" id="btn-cross">联读</button>
+      </div>
+      <pre id="cross-out" class="mono"></pre>
+    </section>
+    <section class="card">
+      <h2>阻断队列（只读）</h2>
+      <div id="triage-hint" class="muted">加载中…</div>
+    </section>
+  </main>
+  <script src="/static/js/common.js"></script>
+  <script src="/static/js/pages/pads.js"></script>
+</body>
+</html>

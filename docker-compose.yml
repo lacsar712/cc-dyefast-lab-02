@@ -1,0 +1,22 @@
+name: dyefast-lab
+services:
+  dyefast:
+    build: ./backend
+    container_name: cc-dyefast-lab-dyefast-02
+    ports: ["13401:13400"]
+    volumes:
+      - dyefast_sqlite:/data
+      - ./frontend:/app/frontend:ro
+    environment:
+      DYEFAST_DATA: /data
+      DYEFAST_PORT: "13400"
+      PYTHONPATH: /app/backend
+      DYEFAST_FRONTEND: /app/frontend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:13400/login', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+volumes:
+  dyefast_sqlite:
