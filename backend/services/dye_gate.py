@@ -1,13 +1,25 @@
 # -*- coding: utf-8 -*-
-"""染程只读联检（与 coldspan linkage / assay chain 语义正交）。"""
+"""染程只读联检（与 coldspan linkage / assay chain 语义正交）。
+
+df-f02 Form A（定方切流锁 · 单轨）：
+  - 开车写口（pad_svc.start_run / create_item）与轧染齐套灯（pad_drive_board）
+    只认本模块 drive_gate_for_pad 的联读结论；
+  - 正式集合由 recipe_svc.formal_set() 供数（dye_recipe.status='定方'），
+    试配/未定方一律在闸外，不设影子轨、不与已落布并排。
+"""
 from __future__ import annotations
+
 from typing import Any
+
 from db import connect
+from services import recipe_svc
+
 
 def _one(sql: str, args: tuple[Any, ...]) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute(sql, args).fetchone()
     return dict(r) if r else None
+
 
 def latest_cloth(lot_no: str):
     return _one("SELECT * FROM cloth_lot WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,))
@@ -60,6 +72,163 @@ def light_ok(lot_no: str) -> bool:
 def grade_pass(lot_no: str) -> bool:
     g = latest_grade(lot_no)
     return bool(g and g.get("status") == "已判" and g.get("rank") in ("A级", "B级"))
+
+
+# ---------------------------------------------------------------------------
+# df-f02：轧染开车统一联读闸（pad_svc 写口与齐套灯共用，唯一事实源）
+# ---------------------------------------------------------------------------
+
+CODE_OK = "OK"
+CODE_LOT_MISSING = "LOT_MISSING"
+CODE_CLOTH_NOT_READY = "CLOTH_NOT_READY"
+CODE_RECIPE_MISSING = "RECIPE_MISSING"
+CODE_RECIPE_LOT_MISMATCH = "RECIPE_LOT_MISMATCH"
+CODE_RECIPE_TRIAL = "RECIPE_TRIAL"
+
+_LIGHT_LABELS = {
+    CODE_RECIPE_TRIAL: "试配禁开",
+    CODE_RECIPE_MISSING: "配方缺失",
+    CODE_RECIPE_LOT_MISMATCH: "账实不符",
+    CODE_CLOTH_NOT_READY: "坯布未点收",
+    CODE_LOT_MISSING: "批号不存在",
+}
+
+
+def drive_gate_for_pad(lot_no: str, recipe_no: str | None = None) -> dict[str, Any]:
+    """轧染开车闸：核对坯布批与开车笺绑定的配方是否在「定方正式集合」内。
+
+    绑定解析优先用笺上显式 recipe_no（跨表对照按绑定关系，而非批内最新配方）；
+    多阻断时配方/账实类原因优先作为主拒因（LOT-朱红12 的主拒因必须是试配）。
+    """
+    lot_no = str(lot_no or "").strip()
+    recipe_no = str(recipe_no or "").strip() or None
+    issues: list[tuple[str, str]] = []
+
+    cloth = latest_cloth(lot_no) if lot_no else None
+    if not cloth:
+        issues.append((CODE_LOT_MISSING, f"坯布批号不存在：{lot_no or '(空)'}"))
+
+    recipe: dict[str, Any] | None = None
+    if recipe_no:
+        recipe = recipe_svc.get_by_recipe_no(recipe_no)
+        if not recipe:
+            issues.append((CODE_RECIPE_MISSING, f"配方号 {recipe_no} 不存在，开车册不得挂空配方"))
+        elif str(recipe.get("lot_no") or "") != lot_no:
+            issues.append((
+                CODE_RECIPE_LOT_MISMATCH,
+                f"配方 {recipe_no} 属于 {recipe.get('lot_no')}，与坯布批 {lot_no} 账实不符，禁止跨批开车",
+            ))
+    else:
+        recipe = latest_recipe(lot_no)
+        if not recipe:
+            issues.append((CODE_RECIPE_MISSING, "尚无染液配方，不能轧染开车"))
+
+    if recipe and not any(code in (CODE_RECIPE_MISSING, CODE_RECIPE_LOT_MISMATCH) for code, _ in issues):
+        if recipe.get("status") != recipe_svc.FORMAL_STATUS:
+            issues.append((
+                CODE_RECIPE_TRIAL,
+                f"配方 {recipe.get('recipe_no')} 状态为「{recipe.get('status')}」（未定方），试配配方不得轧染开车",
+            ))
+
+    if cloth and cloth.get("status") != "已点收":
+        issues.append((CODE_CLOTH_NOT_READY, f"坯布 {lot_no} 仍为「{cloth.get('status')}」，须先入厂点收"))
+
+    if issues:
+        code, reason = issues[0]
+        return {
+            "ok": False,
+            "code": code,
+            "reason": reason,
+            "blockers": [r for _, r in issues],
+            "lot_no": lot_no,
+            "recipe_no": (recipe or {}).get("recipe_no") or recipe_no,
+            "recipe_status": (recipe or {}).get("status"),
+            "recipe_formal": bool(recipe and recipe.get("status") == recipe_svc.FORMAL_STATUS),
+        }
+
+    return {
+        "ok": True,
+        "code": CODE_OK,
+        "reason": "",
+        "blockers": [],
+        "lot_no": lot_no,
+        "recipe_no": (recipe or {}).get("recipe_no") or recipe_no,
+        "recipe_status": (recipe or {}).get("status"),
+        "recipe_formal": True,
+    }
+
+
+def pad_drive_board() -> dict[str, Any]:
+    """轧染齐套灯板：每张开车笺一行灯，全部由 drive_gate_for_pad 同源算出。
+
+    light: go（待开且闸过）/ blocked（待开但闸拒）/ driving（轧染中）/ fallen（已落布）。
+    试配笺恒为 blocked，绝不涂成 go；不另设影子轨。
+    """
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM pad_run ORDER BY id DESC").fetchall()]
+    formal = recipe_svc.formal_set()
+    items: list[dict[str, Any]] = []
+    trial_blocked: list[dict[str, Any]] = []
+    counts = {"go": 0, "blocked": 0, "driving": 0, "fallen": 0}
+
+    for p in rows:
+        p_status = str(p.get("status") or "")
+        gate = drive_gate_for_pad(str(p.get("lot_no") or ""), p.get("recipe_no"))
+        recipe_row = recipe_svc.get_by_recipe_no(str(p.get("recipe_no") or "")) if p.get("recipe_no") else None
+        if recipe_row is None and p.get("lot_no"):
+            recipe_row = latest_recipe(str(p["lot_no"]))
+
+        if p_status == "已落布":
+            light, label = "fallen", "已落布"
+        elif p_status == "轧染中":
+            light, label = "driving", "轧染中"
+        elif p_status == "待开":
+            if gate["ok"]:
+                light, label = "go", "可开车"
+            else:
+                light = "blocked"
+                label = _LIGHT_LABELS.get(gate["code"], "暂不可开")
+        else:
+            light, label = "blocked", f"状态异常：{p_status or '空'}"
+
+        counts[light] = counts.get(light, 0) + 1
+        block_reason = None
+        if p_status == "待开" and not gate["ok"]:
+            block_reason = gate["reason"]
+        detail_reason = p.get("last_reject_reason") or block_reason
+
+        item = {
+            **p,
+            "recipe_exists": bool(recipe_row),
+            "recipe_lot_match": bool(recipe_row and str(recipe_row.get("lot_no") or "") == str(p.get("lot_no") or "")),
+            "recipe_status": (recipe_row or {}).get("status"),
+            "recipe_formal": bool(recipe_row and recipe_row.get("status") == recipe_svc.FORMAL_STATUS),
+            "in_formal_set": bool(p.get("recipe_no") in formal),
+            "gate": gate,
+            "can_start": bool(p_status == "待开" and gate["ok"]),
+            "light": light,
+            "light_label": label,
+            "block_reason": block_reason,
+            "detail_reason": detail_reason,
+        }
+        items.append(item)
+        if light == "blocked" and not item["recipe_formal"]:
+            trial_blocked.append({
+                "run_no": p.get("run_no"), "lot_no": p.get("lot_no"),
+                "recipe_no": p.get("recipe_no"), "recipe_status": item["recipe_status"],
+                "reason": gate["reason"],
+            })
+
+    return {
+        "service": "dye_gate.pad_drive_board",
+        "title": "轧染齐套灯",
+        "formal_recipe_nos": sorted(formal),
+        "items": items,
+        "trial_blocked_runs": trial_blocked,
+        "summary": {"total": len(rows), **counts, "blocked_trial": len(trial_blocked)},
+        "note": "齐套灯与开车写口同读 drive_gate_for_pad；试配在正式集合外，禁开。",
+    }
+
 
 def explain_blockers(lot_no: str) -> list[str]:
     reasons: list[str] = []
@@ -160,7 +329,7 @@ def refusal_examples() -> list[str]:
     ]
 
 def self_check() -> dict[str, Any]:
-    return {"helpers": ["cloth_ready", "recipe_fixed", "pad_fallen", "wash_ok", "rub_ok", "light_ok", "grade_pass", "explain_blockers", "can_seal_card"], "refusals": refusal_examples()}
+    return {"helpers": ["cloth_ready", "recipe_fixed", "pad_fallen", "wash_ok", "rub_ok", "light_ok", "grade_pass", "explain_blockers", "can_seal_card", "drive_gate_for_pad", "pad_drive_board"], "refusals": refusal_examples()}
 
 
 def stage_matrix(lot_no: str) -> list[dict[str, Any]]:
@@ -233,14 +402,9 @@ def pad_gate_for_fastness(lot_no: str) -> dict[str, Any]:
 
 
 def recipe_gate_for_pad(lot_no: str) -> dict[str, Any]:
-    if not cloth_ready(lot_no):
-        return {"ok": False, "reason": "坯布未点收"}
-    r = latest_recipe(lot_no)
-    if not r:
-        return {"ok": False, "reason": "尚无染液配方"}
-    if r.get("status") != "定方":
-        return {"ok": False, "reason": "配方仍为试配"}
-    return {"ok": True, "reason": "", "recipe_no": r.get("recipe_no")}
+    """旧联读口保留：委托统一开车闸（按批最新配方解析），保证全仓同一判定。"""
+    gate = drive_gate_for_pad(lot_no)
+    return {"ok": gate["ok"], "reason": gate["reason"], "recipe_no": gate.get("recipe_no")}
 
 
 def grade_gate_for_card(lot_no: str) -> dict[str, Any]:
@@ -277,6 +441,7 @@ def dye_report(lot_no: str) -> dict[str, Any]:
         "fastness": fastness_bundle(lot_no),
         "pad_gate": pad_gate_for_fastness(lot_no),
         "recipe_gate": recipe_gate_for_pad(lot_no),
+        "drive_gate": drive_gate_for_pad(lot_no),
         "grade_gate": grade_gate_for_card(lot_no),
         "seal": can_seal_card(lot_no),
         "snapshot": snapshot(lot_no),

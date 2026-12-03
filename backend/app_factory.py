@@ -58,6 +58,7 @@ STATUS_MAP = {
     401: falcon.HTTP_401,
     403: falcon.HTTP_403,
     404: falcon.HTTP_404,
+    409: falcon.HTTP_409,
 }
 
 
@@ -79,7 +80,7 @@ def _user(req: falcon.Request, resp: falcon.Response) -> dict[str, Any]:
     if not u:
         _json(resp, {"detail": "未登录"}, 401)
         resp.complete = True
-        raise falcon.HTTPStatus(falcon.HTTP_401, description="未登录")
+        raise falcon.HTTPUnauthorized(description="未登录")
     return u
 
 
@@ -88,7 +89,7 @@ def _write_user(req: falcon.Request, resp: falcon.Response) -> dict[str, Any]:
     if not can_write(u.get("role", "")):
         _json(resp, {"detail": "观察员只读"}, 403)
         resp.complete = True
-        raise falcon.HTTPStatus(falcon.HTTP_403, description="观察员只读")
+        raise falcon.HTTPForbidden(description="观察员只读")
     return u
 
 
@@ -215,7 +216,12 @@ class CrudResource:
         try:
             item = self.svc.create_item(data, u["username"])
         except ValueError as exc:
-            _json(resp, {"detail": str(exc)}, 400)
+            status = getattr(exc, "http_status", 400)
+            payload: dict[str, Any] = {"detail": str(exc)}
+            code = getattr(exc, "code", None)
+            if code:
+                payload["code"] = code
+            _json(resp, payload, status)
             return
         _json(resp, {"ok": True, "item": item})
 
@@ -230,7 +236,48 @@ class StatusResource:
         try:
             item = self.svc.update_status(int(item_id), str(data.get("status") or ""), u["username"])
         except ValueError as exc:
-            _json(resp, {"detail": str(exc)}, 400)
+            status = getattr(exc, "http_status", 400)
+            payload = {"detail": str(exc)}
+            code = getattr(exc, "code", None)
+            if code:
+                payload["code"] = code
+            _json(resp, payload, status)
+            return
+        _json(resp, {"ok": True, "item": item})
+
+
+class PadBoardResource:
+    """轧染齐套灯板：GET /api/pads/drive-board（与开车写口同读 dye_gate）。"""
+
+    def on_get(self, req: falcon.Request, resp: falcon.Response) -> None:
+        _user(req, resp)
+        board = pad_svc.drive_board()
+        _json(resp, {
+            "ok": True,
+            "board": board,
+            "items": board.get("items", []),
+            "summary": board.get("summary", {}),
+        })
+
+
+class PadStartResource:
+    """轧染开车正式动作：POST /api/pads/{item_id}/start。
+
+    试配配方 → 400 RECIPE_TRIAL（正式零增，拒因随响应/详情条留存）；
+    同批争用/重复开车 → 409 drive_conflict（原子认领保证只成一条）。
+    """
+
+    def on_post(self, req: falcon.Request, resp: falcon.Response, item_id: str) -> None:
+        u = _write_user(req, resp)
+        try:
+            item = pad_svc.start_run(int(item_id), u["username"])
+        except ValueError as exc:
+            status = getattr(exc, "http_status", 400)
+            payload = {"detail": str(exc)}
+            code = getattr(exc, "code", None)
+            if code:
+                payload["code"] = code
+            _json(resp, payload, status)
             return
         _json(resp, {"ok": True, "item": item})
 
@@ -251,6 +298,9 @@ def create_app() -> falcon.App:
     app.add_route("/api/dye/report/{lot_no}", ReportResource())
     app.add_route("/api/policy", PolicyResource())
     app.add_route("/api/health", HealthResource())
+    # df-f02：轧染齐套灯板与正式开车动作（必须在通用资源路由旁显式挂载）
+    app.add_route("/api/pads/drive-board", PadBoardResource())
+    app.add_route("/api/pads/{item_id}/start", PadStartResource())
     for name, svc in RESOURCES.items():
         crud = CrudResource(svc, name)
         app.add_route(f"/api/{name}", crud)

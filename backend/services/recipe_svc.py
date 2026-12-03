@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import append_cutover, audit, connect, now_iso
+
+FORMAL_STATUS = "定方"
+TRIAL_STATUS = "试配"
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -19,9 +22,42 @@ def get_item(item_id: int) -> dict[str, Any] | None:
     return dict(r) if r else None
 
 
+def get_by_recipe_no(recipe_no: str) -> dict[str, Any] | None:
+    """按配方号精确定位（轧染笺绑定的是 recipe_no，不是 lot 最新一条）。"""
+    if not recipe_no:
+        return None
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM dye_recipe WHERE recipe_no=?", (recipe_no,)).fetchone()
+    return dict(r) if r else None
+
+
+def formal_set(lot_no: str | None = None) -> set[str]:
+    """正式集合：仅 status='定方' 的配方号；试配/未定方一律在集合外。
+
+    开车册/齐套灯只读此集合（Form A 单轨），不得把试配误判为可开。
+    """
+    sql = "SELECT recipe_no FROM dye_recipe WHERE status=?"
+    args: list[Any] = [FORMAL_STATUS]
+    if lot_no:
+        sql += " AND lot_no=?"
+        args.append(lot_no)
+    with connect() as conn:
+        rows = conn.execute(sql, args).fetchall()
+    return {str(r["recipe_no"]) for r in rows}
+
+
+def formal_recipe_nos(lot_no: str | None = None) -> list[str]:
+    return sorted(formal_set(lot_no))
+
+
+def is_formal(recipe_no: str | None) -> bool:
+    r = get_by_recipe_no(str(recipe_no or ""))
+    return bool(r and r.get("status") == FORMAL_STATUS)
+
+
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
-    data.setdefault("status", '试配')
+    data.setdefault("status", TRIAL_STATUS)
     data.setdefault("note", '')
     data.setdefault("actor", 'system')
     if data.get("recipe_no") in (None, ""):
@@ -63,16 +99,43 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    old_status = str(old.get("status") or "")
     with connect() as conn:
         conn.execute(
             "UPDATE dye_recipe SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
         conn.commit()
-    audit("dye_recipe", item_id, "status", transition_note("dye_recipe", str(old.get("status")), status), actor)
+    audit("dye_recipe", item_id, "status", transition_note("dye_recipe", old_status, status), actor)
+    # 定方切流锁：配方进入正式集合的瞬间写入染程切流账册；退回试配同样入账，供跨表联剔。
+    if status == FORMAL_STATUS and old_status != FORMAL_STATUS:
+        append_cutover(
+            kind="recipe_fix", decision="定方切流", lot_no=str(old.get("lot_no") or ""),
+            recipe_no=str(old.get("recipe_no") or ""),
+            reason=f"配方 {old.get('recipe_no')} 由「{old_status}」定为「{FORMAL_STATUS}」，切入开车正式集合",
+            actor=actor,
+        )
+    elif old_status == FORMAL_STATUS and status == TRIAL_STATUS:
+        append_cutover(
+            kind="recipe_reopen", decision="退回试配", lot_no=str(old.get("lot_no") or ""),
+            recipe_no=str(old.get("recipe_no") or ""),
+            reason=f"配方 {old.get('recipe_no')} 由「{FORMAL_STATUS}」退回「{TRIAL_STATUS}」，退出开车正式集合",
+            actor=actor,
+        )
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
+    return item
+
+
+def finalize_item(item_id: int, actor: str, note: str | None = None) -> dict[str, Any]:
+    """定方动作的语义化入口（定方切流锁）。"""
+    item = update_status(item_id, FORMAL_STATUS, actor)
+    if note:
+        with connect() as conn:
+            conn.execute("UPDATE dye_recipe SET note=?, updated_at=? WHERE id=?", (note, now_iso(), item_id))
+            conn.commit()
+        item = get_item(item_id) or item
     return item
 
 
@@ -99,7 +162,7 @@ def page_bundle() -> dict[str, Any]:
         "title": "染液配方",
         "table": "dye_recipe",
         "summary": summarize(),
-        "note": "染液配方写口只服务本工序；下游可读须走 dye_gate 联读。",
+        "note": "染液配方写口只服务本工序；下游可读须走 dye_gate 联读。定方才进开车正式集合。",
     }
 
 

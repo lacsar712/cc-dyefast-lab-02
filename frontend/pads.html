@@ -5,31 +5,83 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>色牢度染厂台 · 轧染开车</title>
   <link rel="stylesheet" href="/static/css/dyefast.css" />
+  <style>
+    .light-summary { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.2rem 0 0.7rem; }
+    .chip { display: inline-flex; align-items: center; gap: 0.35rem; border: 1px solid var(--line);
+      background: #0f1722; border-radius: 999px; padding: 0.25rem 0.7rem; font-size: 0.82rem; color: var(--muted); }
+    .chip b { color: var(--ink); }
+    .chip.light-go { border-color: var(--ok); color: var(--ok); }
+    .chip.light-bad { border-color: var(--bad); color: var(--bad); }
+    .chip.light-warn { border-color: var(--warn); color: var(--warn); }
+    .chip.light-ok { border-color: var(--accent); color: var(--accent); }
+    .light-badge { display: inline-block; padding: 0.18rem 0.55rem; border-radius: 999px; font-size: 0.78rem;
+      font-weight: 700; white-space: nowrap; border: 1px solid currentColor; }
+    .light-badge.light-go { color: var(--ok); background: rgba(111,191,115,0.12); }
+    .light-badge.light-bad { color: var(--bad); background: rgba(224,112,112,0.14); }
+    .light-badge.light-warn { color: var(--warn); background: rgba(224,179,77,0.12); }
+    .light-badge.light-ok { color: var(--accent); background: rgba(152,193,217,0.12); }
+    .board-table td { vertical-align: top; }
+    .board-table .cell-sub { font-size: 0.76rem; color: var(--muted); margin-top: 0.15rem; }
+    .board-table tr.row-blocked { background: rgba(224,112,112,0.06); }
+    .reason-cell { max-width: 280px; color: #f0c9c9; font-size: 0.82rem; }
+    .row-actions { display: flex; gap: 0.35rem; white-space: nowrap; }
+    .row-actions button { padding: 0.32rem 0.7rem; font-size: 0.82rem; }
+    .btn-start { background: linear-gradient(180deg,#5a8f5e,#3f7a45); }
+    .btn-detail { background: linear-gradient(180deg,#4d6d94,#3d5a80); }
+    .pad-detail-bar { margin-top: 0.8rem; border: 1px solid var(--line); border-left-width: 5px;
+      border-radius: 8px; padding: 0.7rem 0.9rem; background: #0f1722; }
+    .pad-detail-bar.bar-bad { border-left-color: var(--bad); }
+    .pad-detail-bar.bar-warn { border-left-color: var(--warn); }
+    .pad-detail-bar.bar-ok { border-left-color: var(--ok); }
+    .detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
+    .detail-head strong { color: var(--accent); }
+    .detail-head span { font-size: 0.85rem; color: var(--muted); }
+    .detail-reason { font-size: 0.9rem; line-height: 1.5; }
+    .detail-reason.is-bad { color: #f3b4b4; }
+    .detail-reason.is-ok { color: #bfe3c0; }
+    .detail-meta { margin-top: 0.35rem; font-size: 0.76rem; color: var(--muted); }
+  </style>
 </head>
 <body class="loom-shell">
   <aside class="loom-rail" id="loom-rail"></aside>
   <main class="loom-main">
     <header class="loom-head">
       <h1>轧染开车</h1>
-      <p class="muted">轧染中禁止测牢度；已落布才可测三项牢度</p>
+      <p class="muted">试配配方禁轧染开车；齐套灯与开车写口同读 dye_gate 正式集合（定方）。轧染中禁止测牢度；已落布才可测三项牢度</p>
       <p id="session-banner" class="muted">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash hidden"></div>
+
     <section class="card">
-      <div class="card-head"><h2>在机数据</h2><button type="button" id="btn-refresh">刷新</button></div>
+      <div class="card-head">
+        <h2>齐套灯 · 开车闸（试配不得涂成可开）</h2>
+        <div class="row">
+          <label>坯布批号<input id="board-lot-filter" placeholder="按批号过滤，如 LOT-朱红12" /></label>
+          <button type="button" id="btn-board-refresh">刷新灯板</button>
+        </div>
+      </div>
+      <div id="light-summary" class="light-summary"></div>
+      <div id="drive-board"></div>
+      <div id="pad-detail-bar" class="pad-detail-bar hidden" role="status" aria-live="polite"></div>
+      <p class="muted" style="margin-bottom:0">拒因停在轧染详情条：试配开车被当场拒回时，状态不流转、正式开车列零增，拒因随笺持久化并写入染程切流账册。</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>在机数据（轧染册）</h2><button type="button" id="btn-refresh">刷新</button></div>
       <div id="data-table"></div>
     </section>
     <section class="card">
-      <h2>本工序写入</h2>
+      <h2>本工序写入（新建开车笺同样过开车闸）</h2>
       <form id="action-form" class="grid-form" data-write-only>
-        <label>开车号<input name="run_no" type="text" required /></label>
-        <label>坯布批号<input name="lot_no" type="text" required /></label>
-        <label>配方号<input name="recipe_no" type="text" required /></label>
-        <label>车速m/min<input name="speed_mpm" type="number" required /></label>
-        <label>状态<input name="status" type="text" required /></label>
+        <label>开车号<input name="run_no" type="text" required placeholder="如 PAD-朱红-05" /></label>
+        <label>坯布批号<input name="lot_no" type="text" required value="LOT-朱红12" /></label>
+        <label>配方号<input name="recipe_no" type="text" required value="RC-朱红-B" /></label>
+        <label>车速m/min<input name="speed_mpm" type="number" step="0.1" required /></label>
+        <label>状态<input name="status" type="text" required value="待开" /></label>
         <label>备注<input name="note" type="text" /></label>
         <button type="submit" data-write-only>提交写入</button>
       </form>
+      <p class="muted">提示：配方 RC-朱红-B 当前为「试配」，提交将被闸口拒回且不增正式记录；先到「染液配方」页定方、到「坯布入厂」页点收后才可开车。</p>
     </section>
     <section class="card">
       <h2>工序汇总</h2>
@@ -39,7 +91,7 @@
     <section class="card">
       <h2>染程联读</h2>
       <div class="row">
-        <label>坯布批号<input id="cross-lot" placeholder="例如 LOT-靛蓝07" /></label>
+        <label>坯布批号<input id="cross-lot" placeholder="例如 LOT-靛蓝07" value="LOT-朱红12" /></label>
         <button type="button" id="btn-cross">联读</button>
       </div>
       <pre id="cross-out" class="mono"></pre>
